@@ -1,183 +1,111 @@
-// Command build repackages a minimal dlc.dat for sing-geosite.
+// Command build assembles the minimal dlc.dat for sing-geosite.
 //
-// It takes the latest v2fly/domain-list-community dlc.dat and produces a new
-// dlc.dat containing only the two entries sing-geosite needs, trimmed to just
-// the domains that actually feed its two tags:
+// It builds the data directly from the upstream v2fly/domain-list-community
+// source tree (the `data/` directory) using the ported parser in internal/dlc,
+// so this fork no longer depends on a pre-built dlc.dat from any source.
 //
-//   - "cn":             v2fly's cn entry plus the cn-overseas overlay, keeping
-//     only the domains tagged @!cn (=> tag cn@!cn)
-//   - "geolocation-!cn": v2fly's geolocation-!cn entry, keeping only the
-//     domains tagged @cn (=> tag geolocation-!cn@cn)
+// Two lists are resolved, each feeding one sing-geosite tag:
 //
-// Every other domain is dropped, so the published dlc.dat stays tiny while
-// the two tags sing-geosite builds are byte-for-byte identical.
+//   - "geolocation-!cn": resolved normally, keeping only domains tagged @cn
+//     (=> tag geolocation-!cn@cn)
+//   - "cn":              resolved with inclusion bans ignored, keeping only
+//     domains tagged @!cn (=> tag cn@!cn)
+//
+// Every other domain is dropped, so the published dlc.dat stays tiny while the
+// two tags sing-geosite builds are byte-for-byte identical.
 package main
 
 import (
 	"fmt"
 	"os"
-	"strings"
+	"slices"
 
-	"github.com/v2fly/v2ray-core/v5/app/router/routercommon"
+	"github.com/v2fly/domain-list-community/internal/dlc"
+	router "github.com/v2fly/v2ray-core/v5/app/router/routercommon"
 	"google.golang.org/protobuf/proto"
 )
 
-func load(path string) *routercommon.GeoSiteList {
-	b, err := os.ReadFile(path)
-	if err != nil {
-		fmt.Fprintln(os.Stderr, "read:", err)
-		os.Exit(1)
+// toGeoSite converts entries carrying attr into a router.GeoSite, preserving
+// every domain attribute so the downstream tag selection is unchanged.
+func toGeoSite(countryCode string, entries []*dlc.Entry, attr string) *router.GeoSite {
+	site := &router.GeoSite{
+		CountryCode: countryCode,
+		Domain:      make([]*router.Domain, 0, len(entries)),
 	}
-	list := &routercommon.GeoSiteList{}
-	if err = proto.Unmarshal(b, list); err != nil {
-		fmt.Fprintln(os.Stderr, "unmarshal:", err)
-		os.Exit(1)
-	}
-	return list
-}
-
-func findEntry(list *routercommon.GeoSiteList, code string) *routercommon.GeoSite {
-	for _, e := range list.Entry {
-		if strings.EqualFold(e.CountryCode, code) {
-			return e
-		}
-	}
-	return nil
-}
-
-func hasAttr(d *routercommon.Domain, attr string) bool {
-	for _, a := range d.Attribute {
-		if a.Key == attr {
-			return true
-		}
-	}
-	return false
-}
-
-func key(t routercommon.Domain_Type, value string) string {
-	return fmt.Sprintf("%d\x00%s", int(t), value)
-}
-
-func dslType(name string) (routercommon.Domain_Type, bool) {
-	switch name {
-	case "domain":
-		return routercommon.Domain_RootDomain, true
-	case "full":
-		return routercommon.Domain_Full, true
-	case "keyword":
-		return routercommon.Domain_Plain, true
-	case "regexp":
-		return routercommon.Domain_Regex, true
-	default:
-		return 0, false
-	}
-}
-
-// parseOverseas reads data/cn-overseas in the v2fly DSL, e.g.
-//
-//	domain:example.com @!cn
-//	full:www.example.com @!cn
-func parseOverseas(path string) []*routercommon.Domain {
-	raw, err := os.ReadFile(path)
-	if err != nil {
-		fmt.Fprintln(os.Stderr, "read:", err)
-		os.Exit(1)
-	}
-	var out []*routercommon.Domain
-	for _, line := range strings.Split(string(raw), "\n") {
-		line = strings.TrimSpace(line)
-		if line == "" || strings.HasPrefix(line, "#") {
+	for _, entry := range entries {
+		if !slices.Contains(entry.Attrs, attr) {
 			continue
 		}
-		fields := strings.Fields(line)
-		i := strings.Index(fields[0], ":")
-		if i < 0 {
-			continue
+		pdomain := &router.Domain{Value: entry.Value}
+		for _, a := range entry.Attrs {
+			pdomain.Attribute = append(pdomain.Attribute, &router.Domain_Attribute{
+				Key:        a,
+				TypedValue: &router.Domain_Attribute_BoolValue{BoolValue: true},
+			})
 		}
-		typ, ok := dslType(fields[0][:i])
-		if !ok {
-			continue
+		switch entry.Type {
+		case dlc.RuleTypeDomain:
+			pdomain.Type = router.Domain_RootDomain
+		case dlc.RuleTypeRegexp:
+			pdomain.Type = router.Domain_Regex
+		case dlc.RuleTypeKeyword:
+			pdomain.Type = router.Domain_Plain
+		case dlc.RuleTypeFullDomain:
+			pdomain.Type = router.Domain_Full
 		}
-		d := &routercommon.Domain{Type: typ, Value: fields[0][i+1:]}
-		for _, a := range fields[1:] {
-			a = strings.TrimPrefix(a, "@")
-			if a != "" {
-				d.Attribute = append(d.Attribute, &routercommon.Domain_Attribute{Key: a})
-			}
-		}
-		if len(d.Attribute) == 0 {
-			d.Attribute = []*routercommon.Domain_Attribute{{Key: "!cn"}}
-		}
-		out = append(out, d)
+		site.Domain = append(site.Domain, pdomain)
 	}
-	return out
+	return site
 }
 
-// trimByAttr keeps only the domains of entry that carry attr.
-func trimByAttr(entry *routercommon.GeoSite, attr string) *routercommon.GeoSite {
-	trimmed := &routercommon.GeoSite{CountryCode: entry.CountryCode}
-	for _, d := range entry.Domain {
-		if hasAttr(d, attr) {
-			trimmed.Domain = append(trimmed.Domain, d)
-		}
-	}
-	return trimmed
+func fatal(err error) {
+	fmt.Fprintln(os.Stderr, "build:", err)
+	os.Exit(1)
 }
 
 func main() {
-	if len(os.Args) != 4 {
-		fmt.Fprintln(os.Stderr, "usage: build <v2fly-dlc.dat> <cn-overseas-file> <out-dlc.dat>")
+	if len(os.Args) != 3 {
+		fmt.Fprintln(os.Stderr, "usage: build <v2fly-data-dir> <out-dlc.dat>")
 		os.Exit(2)
 	}
-	v2 := load(os.Args[1])
-	overseas := parseOverseas(os.Args[2])
+	dataDir := os.Args[1]
+	outPath := os.Args[2]
 
-	cn := findEntry(v2, "cn")
-	if cn == nil {
-		fmt.Fprintln(os.Stderr, "v2fly dlc.dat has no cn entry")
-		os.Exit(1)
+	// geolocation-!cn@cn: resolve normally so upstream `@-attr` bans apply.
+	geoProc := dlc.NewProcessor(false)
+	if err := geoProc.LoadDir(dataDir); err != nil {
+		fatal(err)
 	}
-	geo := findEntry(v2, "geolocation-!cn")
-	if geo == nil {
-		fmt.Fprintln(os.Stderr, "v2fly dlc.dat has no geolocation-!cn entry")
-		os.Exit(1)
-	}
-
-	cnClone := proto.Clone(cn).(*routercommon.GeoSite)
-	index := make(map[string]*routercommon.Domain, len(cnClone.Domain))
-	for _, d := range cnClone.Domain {
-		index[key(d.Type, d.Value)] = d
-	}
-	for _, od := range overseas {
-		if ex, ok := index[key(od.Type, od.Value)]; ok {
-			if !hasAttr(ex, "!cn") {
-				ex.Attribute = append(ex.Attribute, &routercommon.Domain_Attribute{Key: "!cn"})
-			}
-			continue
-		}
-		cnClone.Domain = append(cnClone.Domain, od)
-		index[key(od.Type, od.Value)] = od
+	geoList, err := geoProc.ResolveList("GEOLOCATION-!CN")
+	if err != nil {
+		fatal(err)
 	}
 
-	// Keep only the domains that actually feed the two sing-geosite tags.
-	cnTrimmed := trimByAttr(cnClone, "!cn")
-	geoTrimmed := trimByAttr(proto.Clone(geo).(*routercommon.GeoSite), "cn")
+	// cn@!cn: resolve with inclusion bans ignored so every @!cn-tagged domain in
+	// the cn closure is kept, including the overseas-only services upstream
+	// excludes from geolocation-cn via `@-!cn`.
+	cnProc := dlc.NewProcessor(true)
+	if err := cnProc.LoadDir(dataDir); err != nil {
+		fatal(err)
+	}
+	cnList, err := cnProc.ResolveList("CN")
+	if err != nil {
+		fatal(err)
+	}
 
-	out := &routercommon.GeoSiteList{
-		Entry: []*routercommon.GeoSite{
-			cnTrimmed,
-			geoTrimmed,
-		},
+	cnSite := toGeoSite("cn", cnList.FinalEntries, "!cn")
+	geoSite := toGeoSite("geolocation-!cn", geoList.FinalEntries, "cn")
+
+	out := &router.GeoSiteList{
+		Entry: []*router.GeoSite{cnSite, geoSite},
 	}
 	b, err := proto.Marshal(out)
 	if err != nil {
-		fmt.Fprintln(os.Stderr, "marshal:", err)
-		os.Exit(1)
+		fatal(err)
 	}
-	if err = os.WriteFile(os.Args[3], b, 0o644); err != nil {
-		fmt.Fprintln(os.Stderr, "write:", err)
-		os.Exit(1)
+	if err := os.WriteFile(outPath, b, 0o644); err != nil {
+		fatal(err)
 	}
 	fmt.Fprintf(os.Stderr, "wrote %s: cn(!cn)=%d domains, geolocation-!cn(cn)=%d domains\n",
-		os.Args[3], len(cnTrimmed.Domain), len(geoTrimmed.Domain))
+		outPath, len(cnSite.Domain), len(geoSite.Domain))
 }

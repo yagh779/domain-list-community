@@ -2,23 +2,25 @@ name: Build dlc.dat
 
 # Produces the minimal dlc.dat consumed by yagh779/sing-geosite.
 #
+# The data is built directly from the upstream v2fly/domain-list-community
+# source tree (its data/ directory) using the parser ported into internal/dlc.
+# No pre-built dlc.dat is downloaded from any third party.
+#
 # Only two entries are shipped, each trimmed to just the domains that feed a
 # sing-geosite tag:
-#   - "cn"             : the data/cn-overseas overlay (domains tagged @!cn)
-#                        => tag cn@!cn
-#   - "geolocation-!cn": upstream v2fly geolocation-!cn, only domains tagged
-#                        @cn => tag geolocation-!cn@cn
+#   - "geolocation-!cn": upstream geolocation-!cn, only domains tagged @cn
+#                        => tag geolocation-!cn@cn
+#   - "cn"             : the cn closure with inclusion bans (@-attr) ignored,
+#                        only domains tagged @!cn => tag cn@!cn
 # No other domain is built.
 #
 # The trimmed dlc.dat and dlc.dat.sha256sum are pushed to the `release` branch
 # (no GitHub Release is created).
 #
-# A rebuild only happens when the data that actually feeds sing-geosite's two
-# tags changed:
-#   - geolocation-!cn@cn : compared against the upstream v2fly dlc.dat
-#   - cn@!cn             : data/cn-overseas, kept in sync with
-#                          nekolsd/domain-list-community cn@!cn
-# If neither changed, the job stops before building anything.
+# A rebuild only happens when the data that actually feeds the two tags changed:
+# the candidate dlc.dat is rebuilt from a fresh checkout of the upstream source
+# and each tag's fingerprint is compared with sync-state.json. If neither
+# fingerprint changed, the job stops before publishing anything.
 
 on:
   schedule:
@@ -54,24 +56,28 @@ jobs:
           go-version-file: go.mod
           cache-dependency-path: go.sum
 
-      - name: Download source dlc.dat files
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: Download v2fly source
         run: |
           set -euo pipefail
-          mkdir -p .work/v2fly .work/nekolsd
-          gh release download --repo v2fly/domain-list-community --pattern dlc.dat -D .work/v2fly --clobber
-          gh release download --repo nekolsd/domain-list-community --pattern dlc.dat -D .work/nekolsd --clobber
+          mkdir -p .work/v2fly-src
+          curl -fsSL \
+            https://github.com/v2fly/domain-list-community/archive/refs/heads/master.tar.gz \
+            -o .work/v2fly-src.tar.gz
+          tar -xzf .work/v2fly-src.tar.gz -C .work/v2fly-src --strip-components=1
+          echo "downloaded $(find .work/v2fly-src/data -type f | wc -l) source data files"
 
-      - name: Detect data changes
+      - name: Build candidate and detect changes
         id: detect
         env:
           FORCE: ${{ inputs.force || 'false' }}
         run: |
           set -euo pipefail
+          go build -o .work/build ./cmd/build
           go build -o .work/sync ./cmd/sync
-          GEO="$(.work/sync hashtag .work/v2fly/dlc.dat 'geolocation-!cn@cn' 2>/dev/null)"
-          CN="$(.work/sync hashtag .work/nekolsd/dlc.dat 'cn@!cn' 2>/dev/null)"
+          mkdir -p .work/candidate
+          .work/build .work/v2fly-src/data .work/candidate/dlc.dat
+          GEO="$(.work/sync hashtag .work/candidate/dlc.dat 'geolocation-!cn@cn' 2>/dev/null)"
+          CN="$(.work/sync hashtag .work/candidate/dlc.dat 'cn@!cn' 2>/dev/null)"
           PREV_GEO="$(jq -r '."geolocation-!cn@cn" // empty' sync-state.json)"
           PREV_CN="$(jq -r '."cn@!cn" // empty' sync-state.json)"
           GEO_CHANGED=false
@@ -91,18 +97,11 @@ jobs:
             echo "No data change: skip build."
           fi
 
-      - name: Update data/cn-overseas from nekolsd
-        if: steps.detect.outputs.cn_changed == 'true'
-        run: .work/sync extract-cn-overseas .work/nekolsd/dlc.dat data/cn-overseas
-
-      - name: Repackage minimal dlc.dat
+      - name: Checksum
         if: steps.detect.outputs.build == 'true'
         run: |
           set -euo pipefail
-          go build -o .work/build ./cmd/build
-          rm -rf dist && mkdir -p dist
-          .work/build .work/v2fly/dlc.dat data/cn-overseas dist/dlc.dat
-          ( cd dist && sha256sum dlc.dat > dlc.dat.sha256sum && cat dlc.dat.sha256sum )
+          ( cd .work/candidate && sha256sum dlc.dat > dlc.dat.sha256sum && cat dlc.dat.sha256sum )
 
       - name: Commit updated sync state
         if: steps.detect.outputs.build == 'true'
@@ -112,11 +111,11 @@ jobs:
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           jq -n --arg geo "${{ steps.detect.outputs.geo }}" --arg cn "${{ steps.detect.outputs.cn }}" \
             '{ "cn@!cn": $cn, "geolocation-!cn@cn": $geo }' > sync-state.json
-          git add sync-state.json data/cn-overseas
+          git add sync-state.json
           if git diff --cached --quiet; then
-            echo "No tracked data change to commit."
+            echo "No sync state change to commit."
           else
-            git commit -m "chore: sync cn-overseas and geolocation-!cn data"
+            git commit -m "chore: update tag fingerprints"
             git push origin master
           fi
 
@@ -127,7 +126,7 @@ jobs:
         run: |
           set -euo pipefail
           work="$(mktemp -d)"
-          cp dist/dlc.dat dist/dlc.dat.sha256sum "$work"/
+          cp .work/candidate/dlc.dat .work/candidate/dlc.dat.sha256sum "$work"/
           cd "$work"
           git init -q
           git config user.name "github-actions[bot]"
